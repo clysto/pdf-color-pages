@@ -21,10 +21,12 @@ type CoverageRecord = {
 }
 
 type AnalysisResult = {
+  pdfPages: number
   totalPages: number
   colorPages: CoverageRecord[]
   records: CoverageRecord[]
   raw: string
+  pageScope: string
 }
 
 const app = document.querySelector<HTMLDivElement>('#app')
@@ -57,6 +59,10 @@ app.innerHTML = `
             <span>彩色阈值</span>
             <input id="threshold-input" type="number" min="0" max="1" step="0.0001" value="0.0001" />
           </label>
+          <label class="field">
+            <span>页码范围</span>
+            <input id="page-range-input" type="text" inputmode="numeric" placeholder="全部，或 1-3,8,10-12" />
+          </label>
           <button id="analyze-button" class="primary-button" type="submit" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 13 5 5L20 7"/></svg>
             <span>开始统计</span>
@@ -70,7 +76,7 @@ app.innerHTML = `
     <section class="results" id="results" hidden>
       <div class="summary-grid">
         <div class="metric">
-          <span>总页数</span>
+          <span>统计页数</span>
           <strong id="total-pages">0</strong>
         </div>
         <div class="metric color">
@@ -124,6 +130,7 @@ const fileInput = document.querySelector<HTMLInputElement>('#pdf-input')!
 const fileTitle = document.querySelector<HTMLSpanElement>('#file-title')!
 const fileMeta = document.querySelector<HTMLSpanElement>('#file-meta')!
 const thresholdInput = document.querySelector<HTMLInputElement>('#threshold-input')!
+const pageRangeInput = document.querySelector<HTMLInputElement>('#page-range-input')!
 const analyzeButton = document.querySelector<HTMLButtonElement>('#analyze-button')!
 const statusLine = document.querySelector<HTMLDivElement>('#status-line')!
 const results = document.querySelector<HTMLElement>('#results')!
@@ -175,7 +182,15 @@ form.addEventListener('submit', async (event) => {
     return
   }
 
-  await analyze(selectedFile, threshold)
+  try {
+    validatePageRangeSyntax(pageRangeInput.value)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '页码范围格式无效。'
+    setStatus(message, 'error')
+    return
+  }
+
+  await analyze(selectedFile, threshold, pageRangeInput.value)
 })
 
 copyButton.addEventListener('click', async () => {
@@ -225,7 +240,7 @@ function setFile(file: File | null) {
   setStatus('准备开始统计。', 'idle')
 }
 
-async function analyze(file: File, threshold: number) {
+async function analyze(file: File, threshold: number, pageRange: string) {
   setBusy(true)
   setStatus('正在加载 Ghostscript WASM...', 'busy')
 
@@ -256,10 +271,10 @@ async function analyze(file: File, threshold: number) {
     }
 
     const rawOutput = readOutput(gs, outputLines)
-    const parsed = parseInkCoverage(rawOutput, threshold)
+    const parsed = parseInkCoverage(rawOutput, threshold, pageRange)
     latestResult = parsed
     renderResult(parsed)
-    setStatus(`完成：${parsed.colorPages.length} / ${parsed.totalPages} 页需要彩色打印。`, 'ok')
+    setStatus(`完成：${parsed.pageScope} 中 ${parsed.colorPages.length} / ${parsed.totalPages} 页需要彩色打印。`, 'ok')
 
     safeUnlink(gs, '/input.pdf')
     safeUnlink(gs, '/inkcov.txt')
@@ -280,8 +295,8 @@ function readOutput(gs: GhostscriptModule, fallbackLines: string[]) {
   }
 }
 
-function parseInkCoverage(raw: string, threshold: number): AnalysisResult {
-  const records: CoverageRecord[] = []
+function parseInkCoverage(raw: string, threshold: number, pageRange: string): AnalysisResult {
+  const allRecords: CoverageRecord[] = []
   const linePattern = /^\s*([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+CMYK\b/
 
   for (const line of raw.split(/\r?\n/)) {
@@ -292,9 +307,9 @@ function parseInkCoverage(raw: string, threshold: number): AnalysisResult {
     const m = Number(match[2])
     const y = Number(match[3])
     const k = Number(match[4])
-    const page = records.length + 1
+    const page = allRecords.length + 1
 
-    records.push({
+    allRecords.push({
       page,
       c,
       m,
@@ -304,15 +319,24 @@ function parseInkCoverage(raw: string, threshold: number): AnalysisResult {
     })
   }
 
-  if (records.length === 0) {
+  if (allRecords.length === 0) {
     throw new Error('没有读到 CMYK 覆盖率记录，请确认这是有效 PDF。')
   }
 
+  const pageSelection = parsePageSelection(pageRange, allRecords.length)
+  const records = pageSelection ? allRecords.filter((record) => pageSelection.pages.has(record.page)) : allRecords
+
+  if (records.length === 0) {
+    throw new Error('页码范围内没有可统计的页面。')
+  }
+
   return {
+    pdfPages: allRecords.length,
     totalPages: records.length,
     colorPages: records.filter((record) => record.isColor),
     records,
     raw,
+    pageScope: pageSelection?.label ?? `全部 ${allRecords.length} 页`,
   }
 }
 
@@ -343,8 +367,55 @@ function renderResult(result: AnalysisResult) {
 function setBusy(isBusy: boolean) {
   analyzeButton.disabled = isBusy || !selectedFile
   thresholdInput.disabled = isBusy
+  pageRangeInput.disabled = isBusy
   fileInput.disabled = isBusy
   analyzeButton.classList.toggle('is-busy', isBusy)
+}
+
+function validatePageRangeSyntax(value: string) {
+  const trimmed = normalizePageRange(value)
+  if (!trimmed) return
+
+  for (const segment of trimmed.split(',')) {
+    if (!/^\d+(-\d+)?$/.test(segment)) {
+      throw new Error('页码范围格式应类似 1-3,8,10-12。')
+    }
+  }
+}
+
+function parsePageSelection(value: string, totalPagesInPdf: number) {
+  const normalized = normalizePageRange(value)
+  if (!normalized) return null
+
+  const pages = new Set<number>()
+  const parts = normalized.split(',')
+
+  for (const part of parts) {
+    const [startText, endText] = part.split('-')
+    const start = Number(startText)
+    const end = endText ? Number(endText) : start
+
+    if (start < 1 || end < 1 || start > end) {
+      throw new Error('页码范围需要从小到大填写，且页码从 1 开始。')
+    }
+
+    if (end > totalPagesInPdf) {
+      throw new Error(`页码范围超出 PDF 总页数：当前 PDF 共 ${totalPagesInPdf} 页。`)
+    }
+
+    for (let page = start; page <= end; page += 1) {
+      pages.add(page)
+    }
+  }
+
+  return {
+    pages,
+    label: `选中 ${pages.size} / ${totalPagesInPdf} 页`,
+  }
+}
+
+function normalizePageRange(value: string) {
+  return value.replace(/[，、]/g, ',').replace(/\s+/g, '').replace(/,+/g, ',').replace(/^,|,$/g, '')
 }
 
 function setStatus(message: string, tone: 'idle' | 'busy' | 'ok' | 'error') {

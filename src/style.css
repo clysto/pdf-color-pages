@@ -208,7 +208,7 @@ h1 {
 
 .controls {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr) auto;
   gap: 14px;
   align-items: end;
 }
@@ -460,7 +460,7 @@ tbody tr:last-child td {
   }
 }
 
-@media (max-width: 560px) {
+@media (max-width: 720px) {
   .controls {
     grid-template-columns: 1fr;
   }
